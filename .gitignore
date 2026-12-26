@@ -1,0 +1,11 @@
+.env
+credentials.json
+data/google_sheets_token.json
+
+# Local environment and secrets
+.env*
+!.env.example
+.venv/
+data/
+credentials*.json
+client_secret*.json
