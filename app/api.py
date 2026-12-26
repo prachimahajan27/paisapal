@@ -252,8 +252,12 @@ def sheets_auth_url():
 
 
 @app.get("/api/sheets/oauth/callback")
-def sheets_oauth_callback(code: str, state: str):
-    _sheets_call(google_sheets.finish_authorization, code, state)
+def sheets_oauth_callback(code: Optional[str] = None, state: Optional[str] = None,
+                          error: Optional[str] = None):
+    try:
+        google_sheets.finish_authorization(code, state, error)
+    except google_sheets.SheetsError:
+        pass  # kept in google_sheets.status(); the Share page shows it
     return RedirectResponse(url="/#share", status_code=303)
 
 
