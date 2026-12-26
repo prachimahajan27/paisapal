@@ -1,5 +1,6 @@
 """Backend-only Google Sheets export using an explicit OAuth consent flow."""
 import os
+import re
 import secrets
 from datetime import datetime
 from pathlib import Path
@@ -8,11 +9,37 @@ from app.db import get_conn
 
 SCOPES = ["https://www.googleapis.com/auth/spreadsheets"]
 DEFAULT_REDIRECT_URI = "http://127.0.0.1:8000/api/sheets/oauth/callback"
-_pending_state = None
+# The sign-in in progress: {"state", "code_verifier"}. Google checks the verifier when the callback
+# swaps the code for a token, so it has to outlive the Flow object that made the URL.
+_pending = None
+_last_error = None
 
 
 class SheetsError(RuntimeError):
     pass
+
+
+def _explain(exc):
+    """Turn a Google API failure into something the user can act on."""
+    status_code = getattr(getattr(exc, "resp", None), "status", None)
+    text = str(exc)
+    if "SERVICE_DISABLED" in text or "accessNotConfigured" in text or "has not been used in project" in text:
+        return ("The Google Sheets API is turned off for your Google Cloud project. "
+                "Enable it, wait a minute, then try again.")
+    if exc.__class__.__name__ == "RefreshError" or status_code == 401:
+        return "Google sign-in has expired. Disconnect, then connect Google again."
+    if status_code == 404:
+        return "Google can't find that spreadsheet. Check the link or ID."
+    if status_code == 403:
+        return "Your Google account can't edit that spreadsheet."
+    return (getattr(exc, "reason", None) or text or exc.__class__.__name__)[:300]
+
+
+def spreadsheet_id_from(value):
+    """Accept either a bare spreadsheet ID or the full docs.google.com link."""
+    value = (value or "").strip()
+    match = re.search(r"/spreadsheets/(?:u/\d+/)?d/([A-Za-z0-9_-]+)", value)
+    return match.group(1) if match else value
 
 
 def _load_env():
@@ -44,37 +71,59 @@ def _libraries():
 def status():
     client_path, token_path = _paths()
     return {"client_configured": client_path.is_file(), "connected": token_path.is_file(),
+            "last_error": _last_error,
             "redirect_uri": os.getenv("GOOGLE_OAUTH_REDIRECT_URI", DEFAULT_REDIRECT_URI)}
 
 
 def authorization_url():
-    global _pending_state
+    global _pending, _last_error
     client_path, _ = _paths()
     if not client_path.is_file():
         raise SheetsError(f"Google OAuth client file not found: {client_path}")
     _, _, Flow, _ = _libraries()
     redirect_uri = os.getenv("GOOGLE_OAUTH_REDIRECT_URI", DEFAULT_REDIRECT_URI)
-    _pending_state = secrets.token_urlsafe(32)
-    flow = Flow.from_client_secrets_file(str(client_path), scopes=SCOPES, state=_pending_state,
-                                         redirect_uri=redirect_uri)
-    url, _ = flow.authorization_url(access_type="offline", prompt="consent", include_granted_scopes="true")
-    return {"authorization_url": url, "state": _pending_state,
+    state = secrets.token_urlsafe(32)
+    code_verifier = secrets.token_urlsafe(64)
+    flow = Flow.from_client_secrets_file(str(client_path), scopes=SCOPES, state=state,
+                                         redirect_uri=redirect_uri, code_verifier=code_verifier)
+    url, _ = flow.authorization_url(access_type="offline", prompt="consent")
+    _pending = {"state": state, "code_verifier": code_verifier}
+    _last_error = None
+    return {"authorization_url": url, "state": state,
             "message": "Open the URL and approve Sheets access. Google returns to the local callback."}
 
 
-def finish_authorization(code, state):
-    global _pending_state
-    if not _pending_state or not secrets.compare_digest(str(state or ""), _pending_state):
-        raise SheetsError("OAuth state did not match. Start the Google connection again.")
+def finish_authorization(code, state, error=None):
+    """Complete the sign-in. A failure is also kept for status(), so the Share page can show it."""
+    global _last_error
+    try:
+        result = _finish_authorization(code, state, error)
+    except SheetsError as exc:
+        _last_error = str(exc)
+        raise
+    _last_error = None
+    return result
+
+
+def _finish_authorization(code, state, error):
+    global _pending
+    if not _pending or not secrets.compare_digest(str(state or "").encode(), _pending["state"].encode()):
+        raise SheetsError("This Google sign-in is no longer active. Click Connect Google to start again.")
+    pending, _pending = _pending, None
+    if error == "access_denied":
+        raise SheetsError("Google access was not approved. If Google blocked the sign-in, add your account "
+                          "as a test user on the OAuth consent screen.")
+    if error or not code:
+        raise SheetsError(f"Google sign-in failed: {str(error or 'no code returned')[:100]}.")
     client_path, token_path = _paths()
     _, _, Flow, _ = _libraries()
     redirect_uri = os.getenv("GOOGLE_OAUTH_REDIRECT_URI", DEFAULT_REDIRECT_URI)
-    flow = Flow.from_client_secrets_file(str(client_path), scopes=SCOPES, state=_pending_state,
-                                         redirect_uri=redirect_uri)
+    flow = Flow.from_client_secrets_file(str(client_path), scopes=SCOPES, state=pending["state"],
+                                         redirect_uri=redirect_uri, code_verifier=pending["code_verifier"])
     try:
         flow.fetch_token(code=code)
     except Exception as exc:
-        raise SheetsError(f"Google authorization failed: {exc.__class__.__name__}.") from exc
+        raise SheetsError(f"Google sign-in failed: {str(exc)[:200] or exc.__class__.__name__}") from exc
     creds = flow.credentials
     token_path.parent.mkdir(parents=True, exist_ok=True)
     token_path.write_text(creds.to_json(), encoding="utf-8")
@@ -82,7 +131,6 @@ def finish_authorization(code, state):
         token_path.chmod(0o600)
     except OSError:
         pass
-    _pending_state = None
     return {"connected": True, "token_file": str(token_path)}
 
 
@@ -111,7 +159,7 @@ def _service():
     except SheetsError:
         raise
     except Exception as exc:
-        raise SheetsError(f"Could not load Google credentials: {exc.__class__.__name__}.") from exc
+        raise SheetsError(f"Could not use the saved Google sign-in. {_explain(exc)}") from exc
 
 
 def create_spreadsheet(title="UPI Spend Tracker"):
@@ -125,7 +173,7 @@ def create_spreadsheet(title="UPI Spend Tracker"):
     except SheetsError:
         raise
     except Exception as exc:
-        raise SheetsError(f"Could not create spreadsheet: {exc.__class__.__name__}.") from exc
+        raise SheetsError(f"Could not create the spreadsheet. {_explain(exc)}") from exc
     return {"spreadsheet_id": result["spreadsheetId"], "title": title, "url": result.get("spreadsheetUrl")}
 
 
@@ -139,7 +187,7 @@ def _ensure_tab(service, spreadsheet_id, title):
 
 
 def sync(spreadsheet_id, month=None):
-    spreadsheet_id = (spreadsheet_id or "").strip()
+    spreadsheet_id = spreadsheet_id_from(spreadsheet_id)
     if not spreadsheet_id:
         raise SheetsError("spreadsheet_id is required.")
     if month:
@@ -191,12 +239,7 @@ def sync(spreadsheet_id, month=None):
     except Exception as exc:
         if isinstance(exc, SheetsError):
             raise
-        message = "Google Sheets API error"
-        try:
-            message = str(exc)[:300]
-        except Exception:
-            pass
-        raise SheetsError(f"Could not sync spreadsheet: {message}") from exc
+        raise SheetsError(f"Could not sync the spreadsheet. {_explain(exc)}") from exc
     return {"spreadsheet_id": spreadsheet_id, "month_filter": month,
             "transactions_found": len(txns), "transactions_added": len(new_rows),
             "transactions_already_present": len(txns) - len(new_rows),
